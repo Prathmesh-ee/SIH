@@ -1,0 +1,51 @@
+# Dependencies
+node_modules/
+.venv/
+venv/
+env/
+
+# Environment variables and local credentials
+.env
+.env.*
+!.env.example
+!.env.*.example
+service.json
+*.pem
+*.key
+
+# Python caches and packaging output
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# JavaScript build, test, and coverage output
+dist/
+build/
+coverage/
+.nyc_output/
+*.local
+
+# Runtime data and logs
+*.log
+*.db
+*.sqlite
+*.sqlite3
+.event-log.ndjson
+qdrant_data*/
+saved_sessions/
+uploads/
+logs.txt
+assessment_report.json
+
+# Editor and operating-system files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.suo
+*.swp
+*.swo

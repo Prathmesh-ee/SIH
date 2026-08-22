@@ -1,17 +1,71 @@
 const redis = require('redis');
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const { registry } = require('./contracts/registry');
 
 const publisher = redis.createClient();
 const subscriber = redis.createClient();
+const EVENT_LOG_PATH = process.env.EVENT_BUS_LOG_PATH || path.join(__dirname, '.event-log.ndjson');
+let redisAvailable = false;
+let redisConnectAttempted = false;
 
-publisher.on('error', (err) => console.error('❌ Redis publisher error:', err));
-subscriber.on('error', (err) => console.error('❌ Redis subscriber error:', err));
+publisher.on('error', (err) => {
+    if (!redisAvailable) return;
+    console.error('❌ Redis publisher error:', err);
+});
+subscriber.on('error', (err) => {
+    if (!redisAvailable) return;
+    console.error('❌ Redis subscriber error:', err);
+});
 
 async function connectRedis() {
-    if (!publisher.isOpen) await publisher.connect();
-    if (!subscriber.isOpen) await subscriber.connect();
-    console.log('✅ Redis connected');
+    if (redisAvailable) return true;
+    if (redisConnectAttempted) return false;
+    redisConnectAttempted = true;
+
+    try {
+        if (!publisher.isOpen) await publisher.connect();
+        if (!subscriber.isOpen) await subscriber.connect();
+        redisAvailable = true;
+        console.log('✅ Redis connected');
+        return true;
+    } catch (err) {
+        redisAvailable = false;
+        console.warn(`⚠️ Redis unavailable, using file-backed event log: ${EVENT_LOG_PATH}`);
+        return false;
+    }
+}
+
+function buildEnvelope(event, data, options = {}) {
+    const contract = registry[event];
+    if (!contract) {
+        throw new Error(
+            `Unknown event "${event}". Add it to contracts/registry.js before publishing.`
+        );
+    }
+
+    const result = contract.schema.safeParse(data);
+    if (!result.success) {
+        throw new Error(
+            `Invalid payload for "${event}": ${JSON.stringify(result.error.format())}`
+        );
+    }
+
+    return {
+        event,
+        version: contract.version,
+        eventId: crypto.randomUUID(),
+        correlationId: options.correlationId || crypto.randomUUID(),
+        source: options.source || 'unknown',
+        timestamp: new Date().toISOString(),
+        data: result.data,
+    };
+}
+
+function appendFallbackEvent(envelope) {
+    fs.mkdirSync(path.dirname(EVENT_LOG_PATH), { recursive: true });
+    fs.appendFileSync(EVENT_LOG_PATH, `${JSON.stringify(envelope)}\n`);
 }
 
 /**
@@ -26,32 +80,14 @@ async function connectRedis() {
  *        generated automatically if omitted
  */
 async function publishEvent(event, data, options = {}) {
-    const contract = registry[event];
-    if (!contract) {
-        throw new Error(
-            `Unknown event "${event}". Add it to contracts/registry.js before publishing.`
-        );
+    const envelope = buildEnvelope(event, data, options);
+
+    if (!redisAvailable) await connectRedis();
+    if (redisAvailable) {
+        await publisher.publish(event, JSON.stringify(envelope));
+    } else {
+        appendFallbackEvent(envelope);
     }
-
-    // Throws a clear validation error if data doesn't match the schema
-    const result = contract.schema.safeParse(data);
-    if (!result.success) {
-        throw new Error(
-            `Invalid payload for "${event}": ${JSON.stringify(result.error.format())}`
-        );
-    }
-
-    const envelope = {
-        event,
-        version: contract.version,
-        eventId: crypto.randomUUID(),
-        correlationId: options.correlationId || crypto.randomUUID(),
-        source: options.source || 'unknown',
-        timestamp: new Date().toISOString(),
-        data: result.data,
-    };
-
-    await publisher.publish(event, JSON.stringify(envelope));
     return envelope;
 }
 
@@ -60,6 +96,26 @@ async function publishEvent(event, data, options = {}) {
  * ({ event, version, eventId, correlationId, source, timestamp, data }).
  */
 async function subscribeEvent(event, callback) {
+    if (!redisAvailable) await connectRedis();
+    if (!redisAvailable) {
+        let offset = 0;
+        const poll = () => {
+            if (!fs.existsSync(EVENT_LOG_PATH)) return;
+            const lines = fs.readFileSync(EVENT_LOG_PATH, 'utf8').split('\n').filter(Boolean);
+            for (const line of lines.slice(offset)) {
+                offset += 1;
+                try {
+                    const envelope = JSON.parse(line);
+                    if (envelope.event === event) callback(envelope);
+                } catch (err) {
+                    console.error('❌ Failed to parse fallback event:', err);
+                }
+            }
+        };
+        poll();
+        return setInterval(poll, 1000);
+    }
+
     await subscriber.subscribe(event, (message) => {
         let envelope;
         try {

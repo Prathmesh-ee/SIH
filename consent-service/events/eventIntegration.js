@@ -1,11 +1,44 @@
-/**
- * Placeholder Event Bus Integration
- * Person 3 is building the actual event-bus contract.
- * This module allows the Consent Service to decouple its business logic
- * from the final messaging queue/event bus implementation.
- */
+import { createRequire } from 'module';
+
+const require = createRequire(import.meta.url);
+let eventBus = null;
+let connectPromise = null;
+
+try {
+  eventBus = require('../../event-bus/eventBus.js');
+} catch (error) {
+  console.warn('[Consent Service] Event bus unavailable. Consent service will keep running without Redis events.', error.message);
+}
+
+async function ensureEventBusConnected() {
+  if (!eventBus?.connectRedis) return false;
+  if (!connectPromise) {
+    connectPromise = eventBus.connectRedis().catch((error) => {
+      console.warn('[Consent Service] Redis event bus connection failed:', error.message);
+      connectPromise = null;
+      return false;
+    });
+  }
+  await connectPromise;
+  return true;
+}
 
 export const publishConsentEvent = async (eventName, payload) => {
-  // TODO: Connect this to the actual event bus via RabbitMQ/Kafka/HTTP when Person 3 finishes it
-  console.log(`[EVENT BUS MOCK] Published event: ${eventName}`, payload);
+  if (!eventBus?.publishEvent) {
+    console.log(`[EVENT BUS FALLBACK] ${eventName}`, payload);
+    return null;
+  }
+
+  const connected = await ensureEventBusConnected();
+  if (!connected) {
+    console.log(`[EVENT BUS FALLBACK] ${eventName}`, payload);
+    return null;
+  }
+
+  try {
+    return await eventBus.publishEvent(eventName, payload, { source: 'consent-service' });
+  } catch (error) {
+    console.error('[Consent Service] Failed to publish consent event:', error.message);
+    return null;
+  }
 };

@@ -138,12 +138,40 @@ Output ONLY a JSON list of objects, where each object represents a selected appr
 
 @router.post("/select-approvals", response_model=ApprovalSelectionOut)
 async def run_approval_selection(payload: ApprovalSelectionIn):
-    if not GOOGLE_API_KEY:
-        raise HTTPException(status_code=500, detail="AI not configured. Add GOOGLE_API_KEY.")
-
     try:
         df = load_regulatory_matrix()
-        approvals = await select_approvals(payload.intake_data, df)
+        if not GOOGLE_API_KEY:
+            sector = str(payload.intake_data.get("sector", "")).lower()
+            location = str(payload.intake_data.get("location", "")).lower()
+            filtered = df[
+                df.apply(
+                    lambda row: (
+                        not sector or sector in str(row.get("sector", "")).lower()
+                        or str(row.get("sector", "")).lower() in sector
+                    )
+                    and (
+                        not location or location in str(row.get("location", "")).lower()
+                        or str(row.get("location", "")).lower() in location
+                    ),
+                    axis=1,
+                )
+            ]
+            if filtered.empty:
+                filtered = df.head(3)
+            approvals = [
+                ApprovalOut(
+                    approval=str(row.get("required_approval", "Regulatory Approval")),
+                    authority=str(row.get("issuing_authority", "Relevant Department")),
+                    documents=[
+                        doc.strip()
+                        for doc in str(row.get("required_documents", "Application Form")).split(",")
+                        if doc.strip()
+                    ],
+                )
+                for _, row in filtered.head(5).iterrows()
+            ]
+        else:
+            approvals = await select_approvals(payload.intake_data, df)
         
         # Generate Markdown checklist
         checklist_lines = ["### Required Approvals Checklist", ""]

@@ -57,6 +57,23 @@ export async function getAllApplications(): Promise<(Application & { applicant: 
 }
 
 /**
+ * Submits a new interop clearance application through the gateway.
+ */
+export async function submitInteropApplication(payload: {
+  citizenId?: string;
+  title?: string;
+  sector?: string;
+  projectType?: string;
+  location?: string;
+  departments?: string[];
+} = {}): Promise<{ application: Application; adapterResults: unknown[]; event: unknown }> {
+  return requestJson<{ application: Application; adapterResults: unknown[]; event: unknown }>("/applications", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
  * Fetches department consent configurations for a citizen.
  */
 export async function getDepartmentConsents(citizenId: string = "CITIZEN-001"): Promise<DepartmentConsent[]> {

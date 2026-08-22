@@ -24,6 +24,7 @@ GEMINI_EMBED_MODEL = os.getenv("EMBEDDING_MODEL", "models/text-embedding-004")
 
 QDRANT_URL = os.getenv("QDRANT_URL", "http://localhost")
 QDRANT_PORT = int(os.getenv("QDRANT_PORT", "6333"))
+QDRANT_PATH = os.getenv("QDRANT_PATH", "./qdrant_data_regulatory")
 RAG_COLLECTION = os.getenv("QDRANT_COLLECTION_NAME", "regulatory-docs")
 RAG_TOP_K = 4
 
@@ -60,16 +61,18 @@ def initialize_rag_service():
     print("Initializing RAG service components for Regulatory Docs...")
     
     if not GOOGLE_API_KEY:
-        print("[WARN] GOOGLE_API_KEY is not set. RAG will not work.")
+        rag_state.update({"fallback_docs": []})
+        print("[WARN] GOOGLE_API_KEY is not set. RAG is using local keyword fallback.")
         return
 
     try:
         embeddings = GoogleGenerativeAIEmbeddings(model=GEMINI_EMBED_MODEL)
         llm = ChatGoogleGenerativeAI(model=GEMINI_CHAT_MODEL, temperature=0.2)
         
-        # Using :memory: mode for local testing as requested.
-        # TODO: Swap back to QDRANT_URL/QDRANT_PORT for real Qdrant in production/demo
-        qclient = QdrantClient(location=":memory:")
+        if QDRANT_PATH:
+            qclient = QdrantClient(path=QDRANT_PATH)
+        else:
+            qclient = QdrantClient(url=QDRANT_URL, port=QDRANT_PORT)
         
         try:
             qclient.get_collection(RAG_COLLECTION)
@@ -95,6 +98,19 @@ def initialize_rag_service():
 
 @router.post("/sync-docs")
 async def sync_docs(file: UploadFile = File(...)):
+    if "fallback_docs" in rag_state:
+        content = await file.read()
+        if not file.filename.endswith(".pdf"):
+            raise HTTPException(400, "Only PDF files are supported for sync.")
+
+        text = _read_pdf(content)
+        if not text.strip():
+            raise HTTPException(400, "Could not extract text from the PDF.")
+
+        docs_to_add = _split_docs(text, file.filename)
+        rag_state["fallback_docs"].extend(docs_to_add)
+        return {"message": f"Successfully stored {len(docs_to_add)} fallback chunks from {file.filename}."}
+
     if "vectorstore" not in rag_state:
         raise HTTPException(status_code=503, detail="RAG service not initialized")
     
@@ -114,6 +130,22 @@ async def sync_docs(file: UploadFile = File(...)):
 
 @router.post("/rag-query", response_model=QueryResponse)
 async def query(request: QueryRequest):
+    if "fallback_docs" in rag_state:
+        terms = [term.lower() for term in request.question.split() if len(term) > 3]
+        scored = []
+        for doc in rag_state["fallback_docs"]:
+            text = doc.page_content.lower()
+            score = sum(1 for term in terms if term in text)
+            if score:
+                scored.append((score, doc))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        selected = [doc for _, doc in scored[:RAG_TOP_K]]
+        if not selected:
+            return QueryResponse(answer="I couldn't find any relevant information in the synced regulatory documents.", sources=[])
+        answer = "Local fallback found relevant regulatory context: " + selected[0].page_content[:700]
+        sources = list(set([doc.metadata.get("source", "unknown") for doc in selected]))
+        return QueryResponse(answer=answer, sources=sources)
+
     retriever, llm = rag_state.get("retriever"), rag_state.get("llm")
     if not retriever or not llm:
         raise HTTPException(status_code=503, detail="RAG service is not ready.")

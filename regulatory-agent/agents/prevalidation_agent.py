@@ -149,7 +149,30 @@ _graph = build_graph()
 @router.post("/prevalidate", response_model=PrevalidationOut)
 async def run_prevalidate(payload: PrevalidationIn):
     if not GOOGLE_API_KEY:
-        raise HTTPException(status_code=500, detail="AI not configured. Add GOOGLE_API_KEY.")
+        submitted_text = " ".join(
+            f"{doc.name} {doc.content_summary}" for doc in payload.submitted_documents
+        ).lower()
+        itemized_scores = []
+        missing_items = []
+        for approval in payload.selected_approvals:
+            approval_terms = [term for term in approval.lower().replace("/", " ").split() if len(term) > 3]
+            matches = sum(1 for term in approval_terms if term in submitted_text)
+            score = 3 if matches else 2 if payload.submitted_documents else 0
+            rationale = "Local fallback matched submitted document summaries." if matches else "Local fallback found partial documentation only."
+            if score < 4:
+                missing_items.append(f"{approval}: Department-specific supporting evidence")
+            itemized_scores.append(ItemizedScore(approval=approval, score=score, rationale=rationale))
+
+        overall_score = round(
+            sum(item.score for item in itemized_scores) / len(itemized_scores),
+            2
+        ) if itemized_scores else 0.0
+        return PrevalidationOut(
+            session_id=payload.session_id,
+            overall_score=overall_score,
+            missing_items=missing_items,
+            itemized_scores=itemized_scores,
+        )
 
     inputs: PrevalidationState = {
         "selected_approvals": payload.selected_approvals,

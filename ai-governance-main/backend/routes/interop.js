@@ -29,6 +29,15 @@ const ADAPTERS = {
 
 const REGULATORY_AGENT_URL = process.env.REGULATORY_AGENT_URL || 'http://localhost:8000';
 const CONSENT_SERVICE_URL = process.env.CONSENT_SERVICE_URL || '';
+const CONSENT_PURPOSE = 'Interop clearance data sharing';
+let eventBus = null;
+let eventBusConnectPromise = null;
+
+try {
+  eventBus = require('../../../event-bus/eventBus.js');
+} catch (error) {
+  console.warn('[interop] event-bus unavailable. Gateway will keep running without Redis events.', error.message);
+}
 
 const citizens = [
   {
@@ -196,6 +205,8 @@ const departmentConsents = [
   },
 ];
 
+const departmentLookup = Object.fromEntries(departmentConsents.map((department) => [department.id, department]));
+
 const consentStateByCitizen = new Map();
 
 function getCitizen(citizenId) {
@@ -211,6 +222,44 @@ function getConsentState(citizenId) {
     consentStateByCitizen.set(citizenId, clone(departmentConsents));
   }
   return consentStateByCitizen.get(citizenId);
+}
+
+async function publishGatewayEvent(eventName, payload) {
+  if (!eventBus?.publishEvent) return null;
+
+  try {
+    if (eventBus.connectRedis) {
+      if (!eventBusConnectPromise) {
+        eventBusConnectPromise = eventBus.connectRedis().catch((error) => {
+          eventBusConnectPromise = null;
+          throw error;
+        });
+      }
+      await eventBusConnectPromise;
+    }
+    return await eventBus.publishEvent(eventName, payload, { source: 'gateway' });
+  } catch (error) {
+    console.warn(`[interop] failed to publish ${eventName}: ${error.message}`);
+    return null;
+  }
+}
+
+function normalizeConsentServiceRows(rows, citizenId) {
+  const state = clone(departmentConsents);
+  if (!Array.isArray(rows)) return getConsentState(citizenId);
+
+  for (const row of rows) {
+    const target = state.find((department) => department.id === row.to_department);
+    if (!target || row.status !== 'ACTIVE') continue;
+
+    const dataTypes = Array.isArray(row.data_types) ? row.data_types : [];
+    for (const field of Object.keys(target.consents)) {
+      target.consents[field] = dataTypes.includes(field);
+    }
+  }
+
+  consentStateByCitizen.set(citizenId, state);
+  return state;
 }
 
 function statusToFrontend(status) {
@@ -396,31 +445,127 @@ router.get('/applications/all', async (req, res) => {
   res.json({ success: true, data: applications });
 });
 
+router.post('/applications', async (req, res) => {
+  const citizen = getCitizen(req.body?.citizenId || 'CITIZEN-001');
+  const projectType = req.body?.projectType || 'Manufacturing License';
+  const location = req.body?.location || 'Navi Mumbai';
+  const departments = Array.isArray(req.body?.departments) && req.body.departments.length
+    ? req.body.departments
+    : Object.keys(ADAPTERS);
+  const applicationId = req.body?.applicationId || `APP-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+  const submittedRecords = {};
+  const adapterResults = await Promise.all(
+    departments.map(async (department) => {
+      const adapter = ADAPTERS[department];
+      if (!adapter) return { department, success: false, error: 'Unknown department adapter' };
+
+      try {
+        const response = await axios.post(`${adapter.baseUrl}/submit_record`, {
+          name: req.body?.applicantName || citizen.name,
+          project_type: projectType,
+          location,
+        }, { timeout: SERVICE_TIMEOUT_MS });
+
+        const referenceId = response.data?.data?.reference_id;
+        if (referenceId) submittedRecords[department] = referenceId;
+        return { department, success: true, referenceId, response: response.data };
+      } catch (error) {
+        return { department, success: false, error: error.message };
+      }
+    })
+  );
+
+  const nowDate = new Date().toISOString().slice(0, 10);
+  const newApplication = {
+    id: applicationId,
+    title: req.body?.title || `New ${projectType}`,
+    sector: req.body?.sector || 'Manufacturing',
+    submissionDate: nowDate,
+    lastUpdate: nowDate,
+    currentStatus: 'Pending',
+    daysPending: 0,
+    reusedFields: ['PAN Card Verification', 'GSTIN Registration'],
+    overallProgress: 20,
+    adapterRefs: submittedRecords,
+    stages: [
+      { name: 'Portal Submission', status: 'completed', date: nowDate, dept: 'Single Window Portal' },
+      ...departments.map((department) => ({
+        name: `${ADAPTERS[department]?.name || department} Review`,
+        status: 'pending',
+        date: null,
+        dept: ADAPTERS[department]?.name || department,
+      })),
+    ],
+  };
+
+  citizen.applications.unshift(newApplication);
+
+  const event = await publishGatewayEvent('application.submitted', {
+    applicationId,
+    citizenId: citizen.id,
+    projectType,
+    location,
+  });
+
+  res.status(201).json({
+    success: true,
+    data: {
+      application: mergeAdapterState(newApplication, await fetchAllAdapterRecords()),
+      adapterResults,
+      event,
+    },
+  });
+});
+
 router.get('/citizens/:citizenId/consents', async (req, res) => {
   if (CONSENT_SERVICE_URL) {
-    return proxyRequest(req, res, `${CONSENT_SERVICE_URL}/citizens/${req.params.citizenId}/consents`, {
-      service: 'consent-service',
-    });
+    try {
+      const response = await axios.get(`${CONSENT_SERVICE_URL}/consent/citizen/${encodeURIComponent(req.params.citizenId)}`, {
+        timeout: SERVICE_TIMEOUT_MS,
+      });
+      return res.json({
+        success: true,
+        data: normalizeConsentServiceRows(response.data, req.params.citizenId),
+      });
+    } catch (error) {
+      console.warn(`[interop] consent-service unavailable, using in-memory consent state: ${error.message}`);
+    }
   }
 
   res.json({ success: true, data: getConsentState(req.params.citizenId) });
 });
 
 router.put('/citizens/:citizenId/consents/:departmentId', async (req, res) => {
-  if (CONSENT_SERVICE_URL) {
-    return proxyRequest(req, res, `${CONSENT_SERVICE_URL}/citizens/${req.params.citizenId}/consents/${req.params.departmentId}`, {
-      service: 'consent-service',
-    });
-  }
-
   const state = getConsentState(req.params.citizenId);
   const dept = state.find((item) => item.id === req.params.departmentId);
   if (!dept) return res.status(404).json({ success: false, error: 'Department consent configuration not found' });
 
   dept.consents = { ...(req.body?.consents || {}) };
+
+  if (CONSENT_SERVICE_URL) {
+    try {
+      const enabledFields = Object.entries(dept.consents)
+        .filter(([, enabled]) => Boolean(enabled))
+        .map(([field]) => field);
+
+      await axios.post(`${CONSENT_SERVICE_URL}/consent`, {
+        citizen_id: req.params.citizenId,
+        application_id: req.body?.applicationId || 'APP-2026-8912',
+        from_department: 'citizen',
+        to_department: req.params.departmentId,
+        data_types: enabledFields,
+        purpose: CONSENT_PURPOSE,
+        expires_at: req.body?.expiresAt || '2026-12-31T23:59:59Z',
+      }, { timeout: SERVICE_TIMEOUT_MS });
+    } catch (error) {
+      console.warn(`[interop] consent-service write failed, keeping in-memory consent state: ${error.message}`);
+    }
+  }
+
   res.json({
     success: true,
-    message: `Consent rules updated successfully for ${dept.name}`,
+    message: `Consent rules updated successfully for ${departmentLookup[req.params.departmentId]?.name || dept.name}`,
     data: dept,
   });
 });
@@ -530,15 +675,17 @@ router.get('/events', async (req, res) => {
   send('ready', { status: 'connected', timestamp: new Date().toISOString() });
 
   let cleanup = () => {};
+  const subscriptions = [];
   try {
     const { connectRedis, subscribeEvent } = require('../../../event-bus/eventBus.js');
     const { registry } = require('../../../event-bus/contracts/registry.js');
     await connectRedis();
-    await Promise.all(
+    const handles = await Promise.all(
       Object.keys(registry).map((eventName) =>
         subscribeEvent(eventName, (envelope) => send(eventName, envelope))
       )
     );
+    subscriptions.push(...handles.filter(Boolean));
   } catch (error) {
     send('warning', {
       message: 'Redis event bus unavailable; streaming heartbeat only.',
@@ -552,6 +699,7 @@ router.get('/events', async (req, res) => {
 
   cleanup = () => {
     clearInterval(heartbeat);
+    subscriptions.forEach((subscription) => clearInterval(subscription));
   };
 
   req.on('close', cleanup);
