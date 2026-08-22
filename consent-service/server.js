@@ -25,13 +25,20 @@ app.get('/health', (req, res) => {
 if (process.env.NODE_ENV !== 'test') {
   const PORT = process.env.PORT || 4000;
   const MONGO_URI = process.env.MONGO_URI || 'mongodb://localhost:27017/consent_service_db';
+  const startServer = (mode) => {
+    app.listen(PORT, () => console.log(`Consent Service running on port ${PORT} (${mode})`));
+  };
   
   mongoose.connect(MONGO_URI)
     .then(() => {
       console.log('Connected to MongoDB');
-      app.listen(PORT, () => console.log(`Consent Service running on port ${PORT}`));
+      startServer('mongodb');
     })
-    .catch((error) => console.error('MongoDB connection error:', error));
+    .catch((error) => {
+      console.warn('MongoDB connection error:', error.message);
+      console.warn('Consent Service falling back to in-memory storage for local demo.');
+      startServer('in-memory');
+    });
 }
 
 export default app;

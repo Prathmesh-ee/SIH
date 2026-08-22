@@ -1,7 +1,49 @@
 import { v4 as uuidv4 } from 'uuid';
+import mongoose from 'mongoose';
 import Consent from '../models/Consent.js';
 import AuditLog from '../models/AuditLog.js';
 import { publishConsentEvent } from '../events/eventIntegration.js';
+
+const memoryConsents = [];
+const memoryAudits = [];
+
+function useMemoryStore() {
+  return mongoose.connection.readyState !== 1;
+}
+
+function serializeConsent(consent) {
+  if (!consent) return null;
+  if (typeof consent.toObject === 'function') return consent.toObject();
+  return consent;
+}
+
+async function saveConsent(consent) {
+  if (useMemoryStore()) {
+    const plain = serializeConsent(consent);
+    memoryConsents.push(plain);
+    return plain;
+  }
+  await consent.save();
+  return consent;
+}
+
+async function saveAudit(audit) {
+  if (useMemoryStore()) {
+    memoryAudits.push(serializeConsent(audit));
+    return audit;
+  }
+  await audit.save();
+  return audit;
+}
+
+async function findLatestConsent(query) {
+  if (useMemoryStore()) {
+    return [...memoryConsents].reverse().find((consent) =>
+      Object.entries(query).every(([key, value]) => consent[key] === value)
+    );
+  }
+  return Consent.findOne(query).sort({ created_at: -1 });
+}
 
 export const createConsent = async (req, res) => {
   try {
@@ -18,7 +60,7 @@ export const createConsent = async (req, res) => {
       expires_at
     });
 
-    await consent.save();
+    const savedConsent = await saveConsent(consent);
 
     const audit = new AuditLog({
       audit_id: `AUD-${uuidv4()}`,
@@ -33,11 +75,18 @@ export const createConsent = async (req, res) => {
       status: "CREATED",
       reason: "Citizen created consent"
     });
-    await audit.save();
+    await saveAudit(audit);
 
-    await publishConsentEvent("consentGranted", { consent_id: consent.consent_id, citizen_id });
+    await publishConsentEvent("consent.granted", {
+      applicationId: application_id || savedConsent.consent_id,
+      citizenId: citizen_id,
+      fromDepartment: from_department,
+      toDepartment: to_department,
+      scope: data_types.join(","),
+      grantedAt: new Date(savedConsent.created_at).toISOString()
+    });
 
-    res.status(201).json(consent);
+    res.status(201).json(savedConsent);
   } catch (error) {
     res.status(400).json({ error: error.message });
   }
@@ -60,7 +109,7 @@ export const checkConsent = async (req, res) => {
       if (consent_id) query.consent_id = consent_id;
       if (citizen_id) query.citizen_id = citizen_id;
       
-      consent = await Consent.findOne(query).sort({ created_at: -1 });
+      consent = await findLatestConsent(query);
 
       if (!consent) {
         allowed = false;
@@ -107,7 +156,7 @@ export const checkConsent = async (req, res) => {
       status: allowed ? "ALLOWED" : "DENIED",
       reason
     });
-    await audit.save();
+    await saveAudit(audit);
 
     res.json({
       allowed,
@@ -122,14 +171,14 @@ export const checkConsent = async (req, res) => {
 export const revokeConsent = async (req, res) => {
   try {
     const { consent_id } = req.params;
-    const consent = await Consent.findOne({ consent_id });
+    const consent = await findLatestConsent({ consent_id });
 
     if (!consent) {
       return res.status(404).json({ error: "Consent not found" });
     }
 
     consent.status = "REVOKED";
-    await consent.save();
+    if (!useMemoryStore()) await consent.save();
 
     const audit = new AuditLog({
       audit_id: `AUD-${uuidv4()}`,
@@ -144,9 +193,15 @@ export const revokeConsent = async (req, res) => {
       status: "REVOKED",
       reason: "Citizen revoked consent"
     });
-    await audit.save();
+    await saveAudit(audit);
 
-    await publishConsentEvent("consentRevoked", { consent_id: consent.consent_id });
+    await publishConsentEvent("consent.revoked", {
+      applicationId: consent.application_id || consent.consent_id,
+      citizenId: consent.citizen_id,
+      fromDepartment: consent.from_department,
+      toDepartment: consent.to_department,
+      revokedAt: new Date().toISOString()
+    });
 
     res.json({ message: "Consent revoked successfully" });
   } catch (error) {
@@ -157,7 +212,9 @@ export const revokeConsent = async (req, res) => {
 export const getConsentsByCitizen = async (req, res) => {
   try {
     const { citizen_id } = req.params;
-    const consents = await Consent.find({ citizen_id });
+    const consents = useMemoryStore()
+      ? memoryConsents.filter((consent) => consent.citizen_id === citizen_id)
+      : await Consent.find({ citizen_id });
     res.json(consents);
   } catch (error) {
     res.status(500).json({ error: error.message });

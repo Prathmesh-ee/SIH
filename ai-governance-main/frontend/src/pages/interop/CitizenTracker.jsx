@@ -4,8 +4,8 @@ import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Search, Calendar, FileText, ShieldCheck, RefreshCw, Eye, Sparkles } from "lucide-react";
-import { getApplicationsForCitizen } from "./api/interopApi";
+import { Search, Calendar, FileText, ShieldCheck, RefreshCw, Eye, Sparkles, Plus } from "lucide-react";
+import { getApplicationsForCitizen, submitInteropApplication } from "./api/interopApi";
 import ApplicationCard from "./components/ApplicationCard";
 import StageTimeline from "./components/StageTimeline";
 import SlaStatusBadge from "./components/SlaStatusBadge";
@@ -16,25 +16,61 @@ export default function CitizenTracker() {
   const [selectedApp, setSelectedApp] = useState(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+
+  const loadData = async (preferredApplicationId = null) => {
+    setLoading(true);
+    try {
+      const data = await getApplicationsForCitizen("CITIZEN-001");
+      setCitizen(data.citizen);
+      setApplications(data.applications);
+      if (data.applications.length > 0) {
+        const preferred = preferredApplicationId
+          ? data.applications.find((app) => app.id === preferredApplicationId)
+          : null;
+        setSelectedApp(preferred || data.applications[0]);
+      }
+    } catch (err) {
+      console.error("Failed to load citizen applications:", err);
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
-    async function loadData() {
-      setLoading(true);
-      try {
-        const data = await getApplicationsForCitizen("CITIZEN-001");
-        setCitizen(data.citizen);
-        setApplications(data.applications);
-        if (data.applications.length > 0) {
-          setSelectedApp(data.applications[0]);
-        }
-      } catch (err) {
-        console.error("Failed to load citizen applications:", err);
-      } finally {
-        setLoading(false);
-      }
-    }
     loadData();
   }, []);
+
+  const handleSubmitDemoApplication = async () => {
+    setSubmitting(true);
+    try {
+      const result = await submitInteropApplication({
+        citizenId: "CITIZEN-001",
+        title: "New Manufacturing Unit Clearance",
+        sector: "Textiles",
+        projectType: "Manufacturing License",
+        location: "Navi Mumbai",
+        departments: ["municipal", "fire-noc", "pollution"],
+      });
+      await loadData(result.application.id);
+
+      if (typeof window.showNotification === "function") {
+        window.showNotification(
+          "success",
+          "Application Submitted",
+          `${result.application.id} was routed through the gateway to department adapters.`,
+          5000
+        );
+      }
+    } catch (err) {
+      console.error("Failed to submit interop application:", err);
+      if (typeof window.showNotification === "function") {
+        window.showNotification("error", "Submission Failed", err.message, 5000);
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   const filteredApps = applications.filter(app =>
     app.id.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -70,15 +106,25 @@ export default function CitizenTracker() {
               Applicant: <span className="font-semibold text-foreground">{citizen?.name}</span> ({citizen?.company}) • GSTIN: <span className="font-mono text-xs">{citizen?.gstin}</span>
             </p>
           </div>
-          <div className="relative w-full md:w-80">
-            <Search className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
-            <Input
-              type="text"
-              placeholder="Search Application..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="pl-9 bg-card border-border text-foreground"
-            />
+          <div className="flex flex-col sm:flex-row gap-3 w-full md:w-auto">
+            <Button
+              onClick={handleSubmitDemoApplication}
+              disabled={submitting}
+              className="bg-primary text-primary-foreground hover:bg-primary/90 flex items-center gap-2"
+            >
+              {submitting ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+              <span>{submitting ? "Submitting..." : "Submit Demo Application"}</span>
+            </Button>
+            <div className="relative w-full md:w-80">
+              <Search className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
+              <Input
+                type="text"
+                placeholder="Search Application..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="pl-9 bg-card border-border text-foreground"
+              />
+            </div>
           </div>
         </div>
 

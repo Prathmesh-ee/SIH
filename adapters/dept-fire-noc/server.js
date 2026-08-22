@@ -3,14 +3,32 @@ const app = express();
 const port = 4002;
 
 // Graceful import of event-bus
-let publishEvent = () => {};
+let publishEvent = async () => {};
+let connectRedis = async () => {};
 try {
-    const publisher = require('../../event-bus/publisher.js');
-    if (publisher && publisher.publishEvent) {
-        publishEvent = publisher.publishEvent;
+    const eventBus = require('../../event-bus/eventBus.js');
+    if (eventBus && eventBus.publishEvent) {
+        publishEvent = eventBus.publishEvent;
+        connectRedis = eventBus.connectRedis;
+        connectRedis().catch((err) => {
+            console.warn('[Adapter] Warning: Redis event bus unavailable. HTTP adapter will keep running.', err.message);
+        });
     }
 } catch (error) {
-    console.warn('[Adapter] Warning: event-bus/publisher.js not found or invalid. Running in standalone mode.');
+    console.warn('[Adapter] Warning: event-bus/eventBus.js not found or invalid. Running in standalone mode.');
+}
+
+function toContractStatus(status) {
+    if (status === 'UnderReview') return 'under_review';
+    return String(status || 'pending').toLowerCase();
+}
+
+async function publishAdapterEvent(eventName, payload) {
+    try {
+        await publishEvent(eventName, payload, { source: 'dept-fire-noc-adapter' });
+    } catch (err) {
+        console.error('[Adapter] Failed to publish event:', err.message);
+    }
 }
 
 app.use(express.json());
@@ -48,11 +66,12 @@ app.post('/submit_record', (req, res) => {
     records.push(newRecord);
     
     // Publish event
-    try {
-        publishEvent('RECORD_SUBMITTED', { department_id: 'fire-noc', record: newRecord });
-    } catch (err) {
-        console.error('[Adapter] Failed to publish event:', err.message);
-    }
+    publishAdapterEvent('department.status_changed', {
+        applicationId: newRecord.id,
+        departmentId: 'fire-noc',
+        status: 'received',
+        updatedAt: new Date().toISOString()
+    });
 
     res.json({ success: true, data: { reference_id: newId, message: 'Record submitted successfully' } });
 });
@@ -75,33 +94,28 @@ app.get('/status/:id', (req, res) => {
     }
     
     if (oldStatus !== record.status) {
-        try {
-            const now = new Date().toISOString();
-            publishEvent('STATUS_CHANGED', { 
-                department_id: 'fire-noc', 
-                record_id: record.id, 
-                old_status: oldStatus, 
-                new_status: record.status,
-                updated_at: now
+        const now = new Date().toISOString();
+        publishAdapterEvent('department.status_changed', {
+            applicationId: record.id,
+            departmentId: 'fire-noc',
+            status: toContractStatus(record.status),
+            updatedAt: now
+        });
+
+        if (record.status === 'Approved') {
+            publishAdapterEvent('application.approved', {
+                applicationId: record.id,
+                departmentId: 'fire-noc',
+                approvedAt: now,
+                remarks: 'Automatically approved'
             });
-            
-            if (record.status === 'Approved') {
-                publishEvent('APPLICATION_APPROVED', {
-                    department_id: 'fire-noc',
-                    record_id: record.id,
-                    approved_at: now,
-                    remarks: 'Automatically approved'
-                });
-            } else if (record.status === 'Rejected') {
-                publishEvent('APPLICATION_REJECTED', {
-                    department_id: 'fire-noc',
-                    record_id: record.id,
-                    rejected_at: now,
-                    reason: 'Automatically rejected'
-                });
-            }
-        } catch (err) {
-            console.error('[Adapter] Failed to publish event:', err.message);
+        } else if (record.status === 'Rejected') {
+            publishAdapterEvent('application.rejected', {
+                applicationId: record.id,
+                departmentId: 'fire-noc',
+                rejectedAt: now,
+                reason: 'Automatically rejected'
+            });
         }
     }
 
