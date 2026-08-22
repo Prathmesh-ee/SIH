@@ -21,6 +21,7 @@ import controlRouter from './routes/controlAssessment.js';
 import commentRouter from './routes/comments.js';
 import documentsRouter from './routes/trust_center_documents.js';
 import governanceAssessmentRouter from './routes/governanceAssessment.js';
+import interopRouter from './routes/interop.js';
 
 import { userQuotaLimiter } from "./middleware/rateLimit.js";
 import { authenticateToken } from "./middleware/auth.js";
@@ -73,6 +74,8 @@ app.get('/', (req, res) => {
 // ------------------------------
 app.use('/requirements', requirementsRouter);
 app.use('/assets', assetsRouter);
+app.use('/interop', interopRouter);
+app.use('/api/interop', interopRouter);
 // ------------------------------
 // PROTECTED ROUTES (AUTH + RATE LIMIT)
 // ------------------------------

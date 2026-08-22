@@ -1,119 +1,116 @@
-import { MOCK_CITIZENS, MOCK_DEPARTMENT_CONSENTS } from "../data/mockData";
+import { getBackendUrl } from "@/config/env";
 import { Citizen, Application, DepartmentConsent } from "../data/types";
+
+type GatewayEnvelope<T> = {
+  success?: boolean;
+  data?: T;
+  error?: string;
+  message?: string;
+};
+
+const INTEROP_BASE = getBackendUrl("/interop");
+
+async function requestJson<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const response = await fetch(`${INTEROP_BASE}${path}`, {
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...(options.headers || {}),
+    },
+  });
+
+  let payload: GatewayEnvelope<T> | T;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new Error(`Gateway returned ${response.status} with no JSON body`);
+  }
+
+  if (!response.ok) {
+    const errorPayload = payload as GatewayEnvelope<T>;
+    throw new Error(errorPayload.error || errorPayload.message || `Gateway request failed with ${response.status}`);
+  }
+
+  if (payload && typeof payload === "object" && "data" in payload) {
+    return (payload as GatewayEnvelope<T>).data as T;
+  }
+
+  return payload as T;
+}
 
 /**
  * Fetches all applications belonging to a specific citizen by their Citizen ID.
- * TODO: Replace with real fetch: fetch(`/api/interop/citizens/${citizenId}/applications`)
  */
-export async function getApplicationsForCitizen(citizenId: string = "CITIZEN-001"): Promise<{ citizen: Citizen; applications: Application[] }> {
-  await new Promise(resolve => setTimeout(resolve, 300));
-  
-  const citizen = MOCK_CITIZENS.find(c => c.id === citizenId) || MOCK_CITIZENS[0];
-  return {
-    citizen,
-    applications: citizen.applications
-  };
+export async function getApplicationsForCitizen(
+  citizenId: string = "CITIZEN-001"
+): Promise<{ citizen: Citizen; applications: Application[] }> {
+  return requestJson<{ citizen: Citizen; applications: Application[] }>(
+    `/citizens/${encodeURIComponent(citizenId)}/applications`
+  );
 }
 
 /**
  * Fetches all applications across all citizens for official dashboard monitoring.
- * TODO: Replace with real fetch: fetch('/api/interop/applications/all')
  */
 export async function getAllApplications(): Promise<(Application & { applicant: string; citizenId: string })[]> {
-  await new Promise(resolve => setTimeout(resolve, 300));
-
-  const allApps: (Application & { applicant: string; citizenId: string })[] = [];
-  MOCK_CITIZENS.forEach(citizen => {
-    citizen.applications.forEach(app => {
-      allApps.push({
-        ...app,
-        applicant: `${citizen.name} (${citizen.company})`,
-        citizenId: citizen.id
-      });
-    });
-  });
-
-  return allApps;
+  return requestJson<(Application & { applicant: string; citizenId: string })[]>("/applications/all");
 }
 
 /**
  * Fetches department consent configurations for a citizen.
- * TODO: Replace with real fetch: fetch(`/api/interop/citizens/${citizenId}/consents`)
  */
 export async function getDepartmentConsents(citizenId: string = "CITIZEN-001"): Promise<DepartmentConsent[]> {
-  await new Promise(resolve => setTimeout(resolve, 300));
-  return MOCK_DEPARTMENT_CONSENTS;
+  return requestJson<DepartmentConsent[]>(`/citizens/${encodeURIComponent(citizenId)}/consents`);
 }
 
 /**
  * Grants/updates granular data sharing consents for a department.
- * TODO: Replace with real fetch: fetch(`/api/interop/citizens/${citizenId}/consents/${departmentId}`, { method: 'PUT', body: JSON.stringify({ consents }) })
  */
 export async function grantConsent(
   citizenId: string,
   departmentId: string,
   consents: Record<string, boolean>
 ): Promise<{ success: boolean; message: string }> {
-  await new Promise(resolve => setTimeout(resolve, 300));
-  
-  const dept = MOCK_DEPARTMENT_CONSENTS.find(d => d.id === departmentId);
-  if (dept) {
-    dept.consents = { ...consents };
+  const response = await fetch(
+    `${INTEROP_BASE}/citizens/${encodeURIComponent(citizenId)}/consents/${encodeURIComponent(departmentId)}`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ consents }),
+    }
+  );
+
+  const payload = await response.json();
+  if (!response.ok) {
+    throw new Error(payload.error || payload.message || "Failed to update consent");
   }
 
   return {
-    success: true,
-    message: `Consent rules updated successfully for ${dept?.name || departmentId}`
+    success: Boolean(payload.success),
+    message: payload.message || "Consent rules updated successfully",
   };
 }
 
 /**
- * Queries the PS 26129 Interop AI Assistant for grounded compliance & clearance answers.
- * TODO: Replace with real fetch: fetch('/api/interop/chat/ask', { method: 'POST', body: JSON.stringify({ question, session_id: sessionId }) })
+ * Queries the PS 26129 Interop AI Assistant through the gateway.
  */
 export async function askInteropAssistant(
   question: string,
   sessionId: string = "interop_session_1"
 ): Promise<{ answer: string; sources: string[]; grounded: boolean }> {
-  await new Promise(resolve => setTimeout(resolve, 400));
-
-  const qLower = question.toLowerCase();
-
-  if (qLower.includes("reuse") || qLower.includes("documents") || qLower.includes("fire noc")) {
-    return {
-      answer: "Verified Corporate PAN, GSTIN Registration, and Corporate Identity credentials from your Fire NOC renewal (#APP-2026-3044) are automatically reused for subsequent applications like Pollution Clearance (#APP-2026-7701). Zero redundant document uploads are required.",
-      sources: ["PS 26129 Master Data Reuse Specification Sec 3.1"],
-      grounded: true
-    };
-  }
-
-  if (qLower.includes("sla") || qLower.includes("timeframe") || qLower.includes("duration")) {
-    return {
-      answer: "The standard SLA timeframe for Municipal Corporation and Fire Department clearances under the Single Window Interoperability Framework is 2 business days. Applications exceeding 2 days are flagged as SLA Breaches on the Official Dashboard.",
-      sources: ["Single Window Service Level Agreement Guidelines 2026"],
-      grounded: true
-    };
-  }
-
-  if (qLower.includes("consent") || qLower.includes("access") || qLower.includes("pollution control board")) {
-    return {
-      answer: "To manage data sharing, navigate to the Consent Console (`/interop/consent`), select the department (e.g., MPCB), and toggle specific parameters (Emissions Log, GSTIN). Click 'Grant Consent' to sign access rules onto the Kavach Ledger.",
-      sources: ["Kavach Consent Engine v1.2 Documentation"],
-      grounded: true
-    };
-  }
-
-  if (qLower.includes("breach") || qLower.includes("overdue") || qLower.includes("pending")) {
-    return {
-      answer: "Currently, Application APP-2026-8912 (Aditya Textiles Ltd - 4 days pending) and Application APP-2026-9022 (Aura Pharmaceuticals - 5 days pending) have exceeded the 2-day SLA limit and are highlighted in red on the Official Dashboard.",
-      sources: ["Official Clearance Review Queue - Realtime Audit"],
-      grounded: true
-    };
-  }
+  const data = await requestJson<{
+    session_id?: string;
+    answer: string;
+    sources?: string[];
+    grounded?: boolean;
+  }>("/chat/ask", {
+    method: "POST",
+    body: JSON.stringify({ question, session_id: sessionId }),
+  });
 
   return {
-    answer: "Based on the PS 26129 Interoperability Framework:\nAll industrial clearances follow a federated master data model. Verified PAN, GSTIN, and Land Records are shared with consent across Municipal, Fire, and Pollution Control Board portals to minimize duplicate submissions.",
-    sources: ["Interoperability Framework General Guidelines"],
-    grounded: true
+    answer: data.answer,
+    sources: data.sources || [],
+    grounded: data.grounded ?? false,
   };
 }
