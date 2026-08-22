@@ -29,6 +29,11 @@ export default defineConfig(({ mode }) => ({
       "config": path.resolve(__dirname, "./src/config"),
     },
   },
+  build: {
+    rollupOptions: {
+      maxParallelFileOps: 64,
+    },
+  },
   // Environment variables configuration
   define: {
     // Ensure environment variables are available in the client
